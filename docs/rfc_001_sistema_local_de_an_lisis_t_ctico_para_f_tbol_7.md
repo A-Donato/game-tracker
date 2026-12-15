@@ -1,183 +1,228 @@
 # RFC-001: Arquitectura Local de Tracking y Análisis Táctico para Fútbol 7
 
-* **Estado:** Borrador (Draft)
+* **Estado:** Borrador (Draft), revisado
 * **Autor:** Proyecto Personal
 * **Fecha:** Diciembre 2026
 * **Hardware Objetivo:** Workstation Local (GPU NVIDIA RTX 3070 Ti - 8 GB VRAM)
-* **Stack Principal:** Python (Extracción CV / Caja Cerrada) + Rust (Motor Táctico & Visor)
+* **Stack Principal:** Python (extractor) + Rust (motor táctico y visor)
+
+Los términos del dominio están definidos en [`GLOSSARY.md`](../GLOSSARY.md).
 
 ---
 
-## 1. Resumen Ejecutivo (Abstract)
+## 1. Resumen Ejecutivo
 
-Este documento define la arquitectura técnica y los contratos de datos para un sistema local (*offline-first*) de análisis táctico de partidos de Fútbol 7. El sistema procesa video grabado desde una única cámara fija, extrae las trayectorias de jugadores y balón proyectadas a coordenadas reales de cancha (en metros), y alimenta un motor de simulación y visualización táctica de alto rendimiento escrito en Rust.
+Sistema local (*offline-first*) para entender cómo ocupa el espacio un equipo de Fútbol 7 y qué tan compacto está. Procesa video de una única cámara fija, obtiene las posiciones de los jugadores en metros sobre la cancha y las muestra en un visor 2D sincronizado con el video.
 
-El diseño prioriza el **desacoplamiento estricto** entre la etapa de visión por computadora (implementada inicialmente en Python para agilizar la experimentación) y el núcleo de análisis/reproducción (en Rust), permitiendo migrar la inferencia a Rust nativo en el futuro sin alterar el resto del sistema.
+El extractor (Python) y el motor con su visor (Rust) están desacoplados por un contrato de datos versionado. El mayor riesgo es que el video no dé posiciones útiles, por lo que se prueba primero, antes de construir el resto.
 
 ---
 
 ## 2. Motivación y Objetivos
 
 ### 2.1 Problema
-Las herramientas comerciales de análisis táctico requieren suscripciones costosas, procesamiento en la nube o hardware especializado multicámara. Por otro lado, las alternativas *open-source* existentes suelen estar acopladas a formatos de proveedores profesionales (SkillCorner, Metrica) o a canchas de Fútbol 11 con tomas televisivas.
+Las herramientas comerciales de análisis táctico requieren suscripciones costosas, procesamiento en la nube o hardware multicámara. Las alternativas *open-source* suelen estar acopladas a formatos de proveedores profesionales o a Fútbol 11 con tomas televisivas.
 
 ### 2.2 Objetivos
-1. **100% Local:** Ejecutar todo el *pipeline* de inferencia y visualización en hardware propio (RTX 3070 Ti) sin costos recurrentes de nube.
-2. **Desacoplamiento mediante Contrato:** Definir un esquema de datos versionado (`v1`) que aísle el extractor de video del motor táctico.
-3. **Calibración Evolutiva:** Soportar desde el día uno distintas alturas y ángulos de cámara (iniciando a ~2 m sobre un arco y escalando a 4–6 m) mediante perfiles de configuración externos.
-4. **Rendimiento Nativo:** Garantizar reproducción fluida (*scrubbing* sin latencia) y cálculos espaciales rápidos (Voronoi, *Pitch Control*, velocidades) utilizando Rust.
+1. **Una pregunta principal:** ¿cómo ocupa el espacio el equipo propio y qué tan compacto está? El único usuario es el autor.
+2. **100% local:** todo corre en hardware propio, sin costos recurrentes.
+3. **Desacoplamiento mediante contrato:** un esquema versionado aísla el extractor del motor.
+4. **Datos honestos:** el sistema distingue lo observado, lo estimado y lo que no sabe.
 
-### 2.3 No-Objetivos (Fuera de alcance en v1)
-* Procesamiento en tiempo real (*live streaming*) durante el partido.
-* Estimación precisa de altura ($z$) del balón desde cámara monocular.
-* Seguimiento con cámaras móviles (*pan/tilt/zoom* dinámico) en la primera iteración.
+Aprender visión por computadora y Rust es un objetivo secundario que no define el alcance.
+
+### 2.3 Fuera de alcance en v1
+* Procesamiento en tiempo real.
+* Métricas por jugador, como la distancia recorrida. Un track no equivale a un jugador.
+* *Pitch Control*, porque depende de velocidades confiables.
+* Detección obligatoria del balón y estimación de su altura.
+* Cámaras móviles.
+* Visor 3D y compilación a WASM.
+* Más de una cancha. El formato admite otras medidas, pero no se prueban.
 
 ---
 
 ## 3. Arquitectura del Sistema
 
-El sistema se divide en tres componentes independientes conectados por archivos estructurados en disco:
-
 ```text
-+-------------------+      +------------------------+      +-----------------------+
-|   Video Fuente    |      |  Perfiles de Cámara    |      |   Datos Abiertos      |
-|   (MP4 / MOV)     |      |  (camera_profile.json) |      | (SkillCorner/Metrica) |
-+---------+---------+      +-----------+------------+      +-----------+-----------+
-          |                            |                               |
-          v                            v                               |
-+---------------------------------------------------+                  |
-| 1. EXTRACTOR DE TRACKING (Caja Cerrada - Python)  |                  |
-|    - Detección (YOLO FP16 en RTX 3070 Ti)         |                  |
-|    - Multi-Object Tracking (ByteTrack / OC-SORT)  |                  |
-|    - Proyección Homográfica (bottom_center -> m)  |                  |
-+-------------------------+-------------------------+                  |
-                          |                                            |
-                          v                                            |
-              +-----------------------+                                |
-              | 2. CONTRATO DE DATOS  |                                |
-              |   tracking_v1.jsonl   |                                |
-              +-----------+-----------+                                |
-                          |                                            |
-                          +--------------------+-----------------------+
-                                               |
-                                               v
-                      +-------------------------------------------------+
-                      | 3. MOTOR TÁCTICO Y VISOR (Núcleo en Rust)       |
-                      |    - Ingesta y validación de esquema (serde)    |
-                      |    - Suavizado y derivación física (vx, vy)     |
-                      |    - Modelos espaciales (Voronoi/Pitch Control) |
-                      |    - Renderizado 2D/3D (WASM o App Tauri)       |
-                      +-------------------------------------------------+
++----------------+   +----------------+   +---------------------+
+| Video          |   | Lente          |   | Calibración         |
+| (MP4)          |   | (lens.json)    |   | (calibration.json)  |
++-------+--------+   +-------+--------+   +----------+----------+
+        |                    |                       |
+        +--------------------+-----------------------+
+                             v
+        +-------------------------------------------+
+        | 1. EXTRACTOR (Python)                     |
+        |    - Detección en 4K por partes           |
+        |    - Tracking (ByteTrack / OC-SORT)       |
+        |    - Corrección de lente y proyección     |
+        |    - Agrupación por color de camiseta     |
+        +--------------------+----------------------+
+                             v
+        +-------------------------------------------+
+        | 2. CONTRATO: solo lo observado            |
+        |    match_meta.json + tracking_v1.jsonl    |
+        +--------------------+----------------------+
+                             v
+        +-------------------------------------------+      +--------------------+
+        | 3. MOTOR Y VISOR (Rust + Tauri)           |<---->| annotations.json   |
+        |    - Suavizado y huecos cortos            |      | (correcciones y    |
+        |    - Bloque y Voronoi                     |      |  posesión)         |
+        |    - Tablero 2D junto al video            |      +--------------------+
+        +-------------------------------------------+
 ```
 
 ---
 
-## 4. Diseño Detallado de Componentes
+## 4. Diseño Detallado
 
-### 4.1 Componente 1: Extractor de Tracking (Python)
-Actúa como un *worker* CLI invocado por archivo de video y perfil de cámara.
-* **Presupuesto de Memoria (8 GB VRAM):**
-  * Inferencia ejecutada en precisión media (`FP16`).
-  * Resolución de entrada controlada (ej. `1280px` de ancho) para maximizar FPS y mantener el consumo de VRAM bajo margen seguro (< 4 GB).
-  * Procesamiento secuencial por lotes (*streaming* de cuadros vía `ffmpeg` / OpenCV) para evitar saturar la RAM del sistema en partidos completos.
-* **Ancla de Proyección:** Para mitigar el error de perspectiva en tomas bajas, la posición en cancha de cada jugador se calcula proyectando el **punto medio inferior de su *bounding box*** (`bottom_center`), asumiendo contacto con el plano del suelo ($z = 0$).
+### 4.1 Grabación
+* Celular (Galaxy S24 FE o S25 FE) en horizontal, con el ultra gran angular (0.5x), en 4K a 30 fps. Falta confirmar en el equipo que ese lente grabe en 4K.
+* Estabilización de video apagada: mueve la imagen y rompe la calibración.
+* Enfoque, exposición y zoom fijos, si la app lo permite.
+* Primera grabación: 10 minutos continuos de partido, desde un córner, a unos 2 m de altura y apuntando al córner opuesto.
+* Los equipos usan colores bien distintos, con pecheras si hace falta.
 
-### 4.2 Componente 2: Perfiles de Cámara Evolutivos (`camera_profile.json`)
-Para permitir cambiar la ubicación de la cámara (ej. pasar del travesaño a 2 m hacia un mástil a 6 m) sin modificar el código fuente, la calibración geométrica se externaliza por sesión.
+### 4.2 Extractor (Python)
+Programa de línea de comandos que recibe un video, una lente y una calibración.
+
+* **Resolución:** procesa el 4K completo dividido en partes. A 58 m un jugador mide unos 40 px en 4K, pero solo unos 14 px a 1280 px de ancho.
+* **Memoria:** inferencia en `FP16` y lectura del video en *streaming*, para no superar los 8 GB de VRAM. La velocidad no es prioritaria.
+* **Ancla de proyección:** el punto medio inferior del *bounding box*, suponiendo contacto con el suelo.
+* **Equipos:** agrupa los tracks por color de camiseta, sin decidir cuál es el equipo propio. Eso lo indica el usuario en el visor.
+
+### 4.3 Lente y calibración
+Son dos archivos porque cambian en momentos distintos.
+
+**Lente (`lens.json`)**: se mide una sola vez por cámara y modo de video, con un tablero de ajedrez impreso. Es necesaria desde v1, porque un ultra gran angular curva las líneas.
 
 ```json
 {
-  "profile_id": "arco_7v7_travesano_v1",
-  "mount_type": "goal_post_center",
-  "estimated_height_m": 2.1,
-  "lens_distortion": {
-    "k1": 0.0,
-    "k2": 0.0,
-    "p1": 0.0,
-    "p2": 0.0
-  },
+  "lens_id": "s24fe_ultrawide_4k30",
+  "image_size_px": [3840, 2160],
+  "camera_matrix": [
+    [1395.0, 0.0, 1920.0],
+    [0.0, 1395.0, 1080.0],
+    [0.0, 0.0, 1.0]
+  ],
+  "distortion": { "k1": 0.0, "k2": 0.0, "p1": 0.0, "p2": 0.0 }
+}
+```
+
+**Calibración (`calibration.json`)**: se hace en cada grabación, marcando a mano al menos 4 puntos conocidos de la cancha que estén en cuadro, sin 3 de ellos alineados. Otros puntos se reservan para medir el error y no se usan para calibrar.
+
+```json
+{
+  "calibration_id": "f7_fecha04_corner",
+  "lens_id": "s24fe_ultrawide_4k30",
+  "camera_position_m": [-25.5, -15.5, 2.0],
+  "pitch_points_px": [[3100, 1150], [1150, 1120], [2500, 1085], [1900, 1080]],
+  "pitch_points_m": [[0.0, -15.0], [0.0, 15.0], [25.0, -15.0], [25.0, 15.0]],
   "homography_3x3": [
     [1.0, 0.0, 0.0],
     [0.0, 1.0, 0.0],
     [0.0, 0.0, 1.0]
-  ],
-  "pitch_points_px": [[120, 450], [1160, 450], [340, 210], [940, 210]],
-  "pitch_points_m": [[-15.0, -25.0], [15.0, -25.0], [-15.0, 25.0], [15.0, 25.0]],
-  "anchor_mode": "bottom_center"
-}
-```
-
-* **Herramienta de Calibración:** Un script auxiliar extraerá el primer cuadro estable del video, permitirá marcar manualmente 4 a 6 intersecciones conocidas de la cancha y persistirá la matriz $H_{3\times3}$ resultante.
-
-### 4.3 Componente 3: Contrato de Datos (`tracking_v1.jsonl`)
-Se adopta **JSON Lines (`.jsonl`)** para el flujo de cuadros (una línea por cuadro, ideal para lectura en *streaming* y depuración humana), precedido por un archivo o cabecera de metadatos del encuentro (`match_meta.json`).
-
-#### Convenciones Espaciales y Temporales
-* **Sistema de Coordenadas:** En metros reales. Origen `(0.0, 0.0)` ubicado en el centro exacto del campo. Eje $X$ representa el largo de la cancha ($\pm L/2$) y eje $Y$ el ancho ($\pm W/2$).
-* **Tiempo:** Se registran tanto el índice de cuadro (`frame`) como la marca de tiempo (`timestamp_ms`) para garantizar sincronización independiente del *framerate*.
-
-#### Estructura de `match_meta.json`
-```json
-{
-  "schema_version": "1.0",
-  "source_video": "f7_fecha04.mp4",
-  "camera_profile_id": "arco_7v7_travesano_v1",
-  "fps": 25.0,
-  "pitch_length_m": 50.0,
-  "pitch_width_m": 30.0,
-  "origin": "center"
-}
-```
-
-#### Estructura de cada línea en `tracking_v1.jsonl`
-```json
-{
-  "frame": 120,
-  "timestamp_ms": 4800,
-  "ball": {
-    "x": 14.2,
-    "y": -3.1,
-    "z": null,
-    "confidence": 0.86,
-    "occluded": false
-  },
-  "tracks": [
-    {
-      "track_id": 7,
-      "role": "player",
-      "team": "home",
-      "x": 16.5,
-      "y": -1.8,
-      "vx": null,
-      "vy": null,
-      "confidence": 0.94
-    }
   ]
 }
 ```
 
-### 4.4 Componente 4: Motor Táctico y Visor (Rust)
-* **Ingesta y Filtrado:** Lectura tipada mediante `serde`. Aplicación de filtros de suavizado (ej. Savitzky-Golay o filtro de Kalman ligero) para eliminar vibraciones de detección y derivar vectores de velocidad ($v_x, v_y$) y aceleración.
-* **Manejo de Incertidumbre:** Cuando `ball.occluded == true` o `ball.confidence < umbral`, el motor interpola visualmente o atenúa el indicador para evitar trayectorias erráticas.
-* **Cálculos Tácticos:** Generación en tiempo real de diagramas de Voronoi, control de espacio (*Pitch Control*), compactación de líneas y distancias recorridas por jugador.
-* **Interfaz:** Compilable a **WebAssembly (WASM)** para correr en navegador o empaquetado como aplicación de escritorio ligera con **Tauri**.
+Los valores numéricos de los ejemplos son ilustrativos.
+
+### 4.4 Contrato de datos
+Contiene solo lo observado y no se modifica después de generado ([ADR-0001](adr/0001-el-tracking-guarda-solo-lo-observado.md)).
+
+* **Coordenadas:** metros, con origen en el centro de la cancha. X es el largo ($\pm L/2$) e Y el ancho ($\pm W/2$), sin importar dónde esté la cámara.
+* **Tiempo:** `timestamp_ms` es el tiempo real del cuadro en el video. No se calcula a partir de los fps, porque un celular puede grabar con fps variables.
+* **Balón:** opcional. `ball` es `null` si no se detectó.
+
+`match_meta.json`:
+
+```json
+{
+  "schema_version": "1.0",
+  "run_id": "f7_fecha04_run01",
+  "source_video": "f7_fecha04.mp4",
+  "calibration_id": "f7_fecha04_corner",
+  "nominal_fps": 30.0,
+  "pitch_length_m": 50.0,
+  "pitch_width_m": 30.0
+}
+```
+
+Cada línea de `tracking_v1.jsonl` es un cuadro:
+
+```json
+{
+  "frame": 120,
+  "timestamp_ms": 4000,
+  "ball": null,
+  "tracks": [
+    { "track_id": 7, "shirt_group": "a", "x": 16.5, "y": -1.8, "confidence": 0.94 }
+  ]
+}
+```
+
+### 4.5 Anotaciones del usuario (`annotations.json`)
+Las escribe el visor, atadas al `run_id` del tracking que corrigen. Guardan:
+
+* qué color es el equipo propio y cuál el rival
+* quiénes son los arqueros y las correcciones de equipo por track
+* la posesión: propia, rival o en disputa
+* hacia qué arco ataca el equipo propio en cada tiempo
+
+### 4.6 Motor y visor (Rust + Tauri)
+* **Visor:** aplicación de escritorio con el tablero 2D y el video original sincronizados. Puede mostrar al equipo propio siempre atacando hacia la derecha.
+* **Huecos:** completa los de hasta 1 segundo y los marca como estimados.
+* **Bloque:** largo y ancho en metros del rectángulo que contiene a los 6 jugadores de campo. Si falta alguno, el instante queda "sin dato".
+* **Zona confiable:** hasta 40 m de la cámara. Los jugadores más lejanos se muestran atenuados. Si uno de ellos define el borde del bloque, ese bloque es poco confiable.
+* **Promedios:** excluyen los instantes sin dato y los bloques poco confiables. El visor muestra qué porcentaje del partido tiene datos, y permite separar los promedios por posesión.
+* **Voronoi:** muestra qué espacio ocupa cada jugador.
 
 ---
 
-## 5. Limitaciones Conocidas y Mitigaciones
+## 5. Limitaciones Conocidas
 
-| Limitación | Impacto en Cámara Baja (~2 m en arco) | Estrategia de Mitigación |
+Error de profundidad estimado para una cámara a 2 m, en 4K, con unos 108° de apertura horizontal y 3 px de vibración en el *bounding box*. Son estimaciones geométricas que la Fase 0 debe contrastar.
+
+| Distancia | Error aproximado | Cancha (50 × 30 m) dentro de esa distancia |
 | :--- | :--- | :--- |
-| **Compresión de profundidad** | Pequeños errores en píxeles cerca del arco opuesto generan desviaciones de 1–2 m reales. | Aceptar tolerancia táctica en v1; priorizar elevar cámara a 4–6 m en v2. |
-| **Oclusiones frontales** | Jugadores cercanos tapan a los del fondo, provocando pérdida temporal de `track_id`. | Usar *trackers* con predicción de movimiento (ByteTrack/OC-SORT) y reasociación por color de camiseta. |
-| **Detección de balón** | El balón pequeño se confunde con el fondo o sufre *motion blur*. | Registrar campo `confidence` explícito y permitir interpolación controlada en el visor Rust. |
-| **Distorsión gran angular** | Curvatura de líneas laterales en lentes abiertos. | Reservar coeficientes `lens_distortion` en `camera_profile.json` para calibración futura. |
+| 30 m | ~1 m | ~47% |
+| 42 m | ~2 m | ~76% |
+| 58 m | ~3,6 m | 100% |
+
+| Limitación | Impacto | Mitigación |
+| :--- | :--- | :--- |
+| **Compresión de profundidad** | El error crece con el cuadrado de la distancia. | Zona confiable de 40 m. Subir la cámara lo reduce en proporción a la altura. |
+| **Oclusiones** | A 2 m los jugadores cercanos tapan a los del fondo y los tracks se cortan. | Completar huecos cortos, marcar el resto "sin dato" y subir la cámara. |
+| **Bloque incompleto** | Necesita a los 6 jugadores de campo a la vez. Con 80% de detección por jugador y fallos independientes, ocurriría en solo el 26% de los cuadros. | Medirlo en la Fase 0. |
+| **Balón** | Es pequeño y sale movido. | Opcional en v1. La posesión se marca a mano. |
 
 ---
 
-## 6. Hoja de Ruta (Roadmap)
+## 6. Hoja de Ruta
 
-* **Fase 1 — Núcleo y Visor en Rust:** Implementar el parser de `tracking_v1.jsonl` y el tablero 2D interactivo en Rust, validándolo inicialmente con *datasets* abiertos (SkillCorner / Metrica adaptados al esquema).
-* **Fase 2 — Caja Cerrada en Python:** Construir el calibrador manual de homografía y el script de inferencia (YOLO + ByteTrack) optimizado para la RTX 3070 Ti con cámara fija a ~2 m sobre el arco.
-* **Fase 3 — Evolución de Cámara y Refinamiento:** Elevar la cámara (4–6 m), generar el nuevo perfil de calibración y ajustar clasificación de equipos por color de camiseta.
-* **Fase 4 — Unificación Nativa en Rust:** Exportar los modelos entrenados/ajustados a formato `.onnx` y reemplazar el *worker* de Python por inferencia nativa en Rust usando el *crate* `ort` con aceleración CUDA.
+### Fase 0: Prueba de viabilidad (Python, código descartable)
+Grabar el video de la sección 4.1, calibrarlo y detectar jugadores. Para avanzar, dentro de los 40 m de la cámara tiene que cumplir:
+
+* error de hasta 2 m en marcas conocidas que no se usaron para calibrar
+* al menos 80% de los jugadores visibles detectados, contados a mano en 20 cuadros
+
+También se mide en qué porcentaje del tiempo se puede calcular el bloque del equipo propio. No condiciona el avance, pero indica si conviene subir la cámara.
+
+Si no cumple, se graba de nuevo desde más alto antes de escribir más código.
+
+### Fase 1: Extractor (Python)
+Herramientas de lente y calibración, detección en 4K por partes, tracking, agrupación por color y escritura del contrato.
+
+### Fase 2: Motor y visor (Rust + Tauri)
+Lectura del contrato, tablero 2D con video, bloque, Voronoi, posesión y correcciones.
+
+---
+
+## 7. Delirios a Futuro
+
+Ideas sin compromiso, fecha ni fase asignada. No condicionan el diseño de v1.
+
+* **Electrónica propia para seguir a los jugadores:** Un dispositivo que lleve puesto cada jugador (ej. GPS o UWB con balizas alrededor de la cancha, más un acelerómetro). Daría lo que la cámara no puede garantizar: la identidad de cada jugador durante todo el partido, sin cortes por oclusión y, con ella, métricas individuales como la distancia recorrida. Sería una fuente de datos alternativa o complementaria al video. Queda por averiguar la precisión real, el costo, la autonomía y si es cómodo y seguro jugar con eso puesto.
+* **Visión en Rust:** Exportar los modelos a `.onnx` y reemplazar el extractor de Python por inferencia nativa con el *crate* `ort` y CUDA. El contrato de datos lo permite sin tocar el resto.
