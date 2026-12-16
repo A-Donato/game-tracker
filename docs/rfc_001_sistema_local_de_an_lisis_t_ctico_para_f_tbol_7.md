@@ -12,7 +12,7 @@ Los términos del dominio están definidos en [`GLOSSARY.md`](../GLOSSARY.md).
 
 ## 1. Resumen Ejecutivo
 
-Sistema local (*offline-first*) para entender cómo ocupa el espacio un equipo de Fútbol 7 y qué tan compacto está. Procesa video de una única cámara fija, obtiene las posiciones de los jugadores en metros sobre la cancha y las muestra en un visor 2D sincronizado con el video.
+Sistema local (*offline-first*) para entender cómo ocupa el espacio un equipo de Fútbol 7 y qué tan compacto está. Procesa video de una única cámara en altura, obtiene las posiciones de los jugadores en metros sobre la cancha y las muestra en un visor 2D sincronizado con el video.
 
 El extractor (Python) y el motor con su visor (Rust) están desacoplados por un contrato de datos versionado. El mayor riesgo es que el video no dé posiciones útiles, por lo que se prueba primero, antes de construir el resto.
 
@@ -36,7 +36,7 @@ Aprender visión por computadora y Rust es un objetivo secundario que no define 
 * Métricas por jugador, como la distancia recorrida. Un track no equivale a un jugador.
 * *Pitch Control*, porque depende de velocidades confiables.
 * Detección obligatoria del balón y estimación de su altura.
-* Cámaras móviles.
+* Cámaras que se desplazan o siguen la jugada. Compensar la oscilación de una cámara montada en altura sí está dentro del alcance.
 * Visor 3D y compilación a WASM.
 * Más de una cancha. El formato admite otras medidas, pero no se prueban.
 
@@ -55,9 +55,11 @@ Aprender visión por computadora y Rust es un objetivo secundario que no define 
         +-------------------------------------------+
         | 1. EXTRACTOR (Python)                     |
         |    - Detección en 4K por partes           |
+        |      -> detections_v1.jsonl (píxeles)     |
+        |    - Compensación de movimiento de cámara |
         |    - Tracking (ByteTrack / OC-SORT)       |
-        |    - Corrección de lente y proyección     |
         |    - Agrupación por color de camiseta     |
+        |    - Corrección de lente y proyección     |
         +--------------------+----------------------+
                              v
         +-------------------------------------------+
@@ -73,23 +75,36 @@ Aprender visión por computadora y Rust es un objetivo secundario que no define 
         +-------------------------------------------+
 ```
 
+### Cómo se usa en la PC
+Un único programa de Windows (`.exe`) ejecuta el extractor como un proceso aparte y lee sus archivos. El extractor es un comando que funciona por sí solo, por lo que también se puede usar desde la terminal o desde una skill de Claude Code ([ADR-0002](adr/0002-un-programa-de-escritorio-que-ejecuta-el-extractor-como-comando.md)).
+
+Cada partido es una carpeta fuera del repo, con el video, la calibración, las detecciones, el tracking y las anotaciones. La lente se guarda aparte, porque se comparte entre partidos.
+
 ---
 
 ## 4. Diseño Detallado
 
 ### 4.1 Grabación
+La cámara definitiva va montada en altura, con un soporte propio que está en desarrollo. Grabar a 2 m es solo una prueba de concepto del procesamiento.
+
 * Celular (Galaxy S24 FE o S25 FE) en horizontal, con el ultra gran angular (0.5x), en 4K a 30 fps. Falta confirmar en el equipo que ese lente grabe en 4K.
 * Estabilización de video apagada: mueve la imagen y rompe la calibración.
 * Enfoque, exposición y zoom fijos, si la app lo permite.
-* Primera grabación: 10 minutos continuos de partido, desde un córner, a unos 2 m de altura y apuntando al córner opuesto.
+* Primera grabación (prueba de concepto): 10 minutos continuos de partido, desde un córner, a unos 2 m de altura y apuntando al córner opuesto.
+* En altura, el soporte tiene que ser lo más rígido posible. A 8 m, una inclinación de 0,5° corre unos 2 m la posición de un jugador a 42 m.
+* Si el soporte lleva otra cámara, se mide su propia lente.
 * Los equipos usan colores bien distintos, con pecheras si hace falta.
 
 ### 4.2 Extractor (Python)
-Programa de línea de comandos que recibe un video, una lente y una calibración.
+Programa de línea de comandos que recibe un video, una lente y una calibración. Trabaja en dos pasos: la detección, que es lo costoso, y todo lo demás, que se puede repetir sin volver a usar la GPU.
 
+* **Detecciones en píxeles:** el primer paso guarda cada recuadro en `detections_v1.jsonl`, en píxeles de la imagen original y sin filtrar. Corregir la calibración, el tracking o un filtro no obliga a detectar de nuevo.
 * **Resolución:** procesa el 4K completo dividido en partes. A 58 m un jugador mide unos 40 px en 4K, pero solo unos 14 px a 1280 px de ancho.
+* **Cuadros:** procesa todos. Analizar menos cuadros por segundo es una optimización que solo se adopta si, comparada con el resultado completo, no lo empeora.
+* **Movimiento de cámara:** estima cuánto se movió la imagen respecto del cuadro de calibración, usando las líneas y el fondo, y lo compensa antes de proyectar. Si no puede estimarlo, no escribe posiciones para ese cuadro.
 * **Memoria:** inferencia en `FP16` y lectura del video en *streaming*, para no superar los 8 GB de VRAM. La velocidad no es prioritaria.
-* **Ancla de proyección:** el punto medio inferior del *bounding box*, suponiendo contacto con el suelo.
+* **Ancla de proyección:** el punto medio inferior del *bounding box*, suponiendo contacto con el suelo. Si otro jugador tapa los pies, el recuadro termina más arriba y la posición se corre hacia el fondo, por lo que hay que identificar esos casos.
+* **Personas que no juegan:** suplentes y público se descartan por su posición fuera de la cancha, con un margen acorde al error. El árbitro se separa por color.
 * **Equipos:** agrupa los tracks por color de camiseta, sin decidir cuál es el equipo propio. Eso lo indica el usuario en el visor.
 
 ### 4.3 Lente y calibración
@@ -130,11 +145,25 @@ Son dos archivos porque cambian en momentos distintos.
 Los valores numéricos de los ejemplos son ilustrativos.
 
 ### 4.4 Contrato de datos
-Contiene solo lo observado y no se modifica después de generado ([ADR-0001](adr/0001-el-tracking-guarda-solo-lo-observado.md)).
+`detections_v1.jsonl` es un archivo intermedio del extractor: el motor no lo lee. Cada línea es un cuadro, con los recuadros como `[x1, y1, x2, y2]`:
+
+```json
+{
+  "frame": 120,
+  "timestamp_ms": 4000,
+  "detections": [
+    { "bbox_px": [2310.5, 1102.0, 2342.0, 1178.5], "confidence": 0.94 }
+  ]
+}
+```
+
+El contrato con el motor son `match_meta.json` y `tracking_v1.jsonl`. Contiene solo lo observado y no se modifica después de generado ([ADR-0001](adr/0001-el-tracking-guarda-solo-lo-observado.md)).
 
 * **Coordenadas:** metros, con origen en el centro de la cancha. X es el largo ($\pm L/2$) e Y el ancho ($\pm W/2$), sin importar dónde esté la cámara.
 * **Tiempo:** `timestamp_ms` es el tiempo real del cuadro en el video. No se calcula a partir de los fps, porque un celular puede grabar con fps variables.
 * **Balón:** opcional. `ball` es `null` si no se detectó.
+* **Origen:** `detection_run_id` y `calibration_id` dicen de qué detecciones y de qué calibración salió el tracking. Cada nuevo procesamiento genera otro `run_id`.
+* **Zona confiable:** `reliable_distance_m` es la distancia a la cámara hasta la que se confía en las posiciones (ver 4.6).
 
 `match_meta.json`:
 
@@ -143,7 +172,9 @@ Contiene solo lo observado y no se modifica después de generado ([ADR-0001](adr
   "schema_version": "1.0",
   "run_id": "f7_fecha04_run01",
   "source_video": "f7_fecha04.mp4",
+  "detection_run_id": "f7_fecha04_det01",
   "calibration_id": "f7_fecha04_corner",
+  "reliable_distance_m": 40.0,
   "nominal_fps": 30.0,
   "pitch_length_m": 50.0,
   "pitch_width_m": 30.0
@@ -173,9 +204,10 @@ Las escribe el visor, atadas al `run_id` del tracking que corrigen. Guardan:
 
 ### 4.6 Motor y visor (Rust + Tauri)
 * **Visor:** aplicación de escritorio con el tablero 2D y el video original sincronizados. Puede mostrar al equipo propio siempre atacando hacia la derecha.
+* **Procesamiento:** desde la ventana se elige el video, se inicia el extractor y se ve su avance.
 * **Huecos:** completa los de hasta 1 segundo y los marca como estimados.
 * **Bloque:** largo y ancho en metros del rectángulo que contiene a los 6 jugadores de campo. Si falta alguno, el instante queda "sin dato".
-* **Zona confiable:** hasta 40 m de la cámara. Los jugadores más lejanos se muestran atenuados. Si uno de ellos define el borde del bloque, ese bloque es poco confiable.
+* **Zona confiable:** hasta la distancia en que el error de profundidad estimado llega a unos 2 m. Depende de la altura y de la lente: a 2 m de altura son unos 40 m, y a 8 m debería abarcar toda la cancha. Los jugadores más lejanos se muestran atenuados. Si uno de ellos define el borde del bloque, ese bloque es poco confiable.
 * **Promedios:** excluyen los instantes sin dato y los bloques poco confiables. El visor muestra qué porcentaje del partido tiene datos, y permite separar los promedios por posesión.
 * **Voronoi:** muestra qué espacio ocupa cada jugador.
 
@@ -183,17 +215,18 @@ Las escribe el visor, atadas al `run_id` del tracking que corrigen. Guardan:
 
 ## 5. Limitaciones Conocidas
 
-Error de profundidad estimado para una cámara a 2 m, en 4K, con unos 108° de apertura horizontal y 3 px de vibración en el *bounding box*. Son estimaciones geométricas que la Fase 0 debe contrastar.
+Error de profundidad estimado para una cámara quieta, en 4K, con unos 108° de apertura horizontal y 3 px de vibración en el *bounding box*. Son estimaciones geométricas que la Fase 0 debe contrastar.
 
-| Distancia | Error aproximado | Cancha (50 × 30 m) dentro de esa distancia |
-| :--- | :--- | :--- |
-| 30 m | ~1 m | ~47% |
-| 42 m | ~2 m | ~76% |
-| 58 m | ~3,6 m | 100% |
+| Distancia | Error a 2 m de altura | Error a 8 m de altura | Cancha (50 × 30 m) dentro de esa distancia |
+| :--- | :--- | :--- | :--- |
+| 30 m | ~1 m | ~0,3 m | ~47% |
+| 42 m | ~2 m | ~0,5 m | ~76% |
+| 58 m | ~3,6 m | ~0,9 m | 100% |
 
 | Limitación | Impacto | Mitigación |
 | :--- | :--- | :--- |
-| **Compresión de profundidad** | El error crece con el cuadrado de la distancia. | Zona confiable de 40 m. Subir la cámara lo reduce en proporción a la altura. |
+| **Compresión de profundidad** | El error crece con el cuadrado de la distancia. | Subir la cámara lo reduce en proporción a la altura. Zona confiable calculada para cada grabación. |
+| **Movimiento de la cámara** | En altura, el viento puede inclinarla y la calibración deja de valer. | Soporte rígido y compensación por cuadro. Medirlo en la Fase 0. |
 | **Oclusiones** | A 2 m los jugadores cercanos tapan a los del fondo y los tracks se cortan. | Completar huecos cortos, marcar el resto "sin dato" y subir la cámara. |
 | **Bloque incompleto** | Necesita a los 6 jugadores de campo a la vez. Con 80% de detección por jugador y fallos independientes, ocurriría en solo el 26% de los cuadros. | Medirlo en la Fase 0. |
 | **Balón** | Es pequeño y sale movido. | Opcional en v1. La posesión se marca a mano. |
@@ -203,17 +236,19 @@ Error de profundidad estimado para una cámara a 2 m, en 4K, con unos 108° de a
 ## 6. Hoja de Ruta
 
 ### Fase 0: Prueba de viabilidad (Python, código descartable)
-Grabar el video de la sección 4.1, calibrarlo y detectar jugadores. Para avanzar, dentro de los 40 m de la cámara tiene que cumplir:
+**Etapa A: prueba de concepto a 2 m.** Grabar el video de la sección 4.1, calibrarlo y detectar jugadores. Sirve para comprobar que el procesamiento funciona de punta a punta. Se miden los mismos números que en la etapa B, pero un mal resultado a esta altura no descarta el proyecto.
+
+**Etapa B: cámara en altura.** Se repite con el soporte definitivo, o con otro que alcance una altura similar, y se mide también cuánto se mueve la cámara. Para avanzar a la Fase 1, dentro de la zona confiable tiene que cumplir:
 
 * error de hasta 2 m en marcas conocidas que no se usaron para calibrar
 * al menos 80% de los jugadores visibles detectados, contados a mano en 20 cuadros
 
-También se mide en qué porcentaje del tiempo se puede calcular el bloque del equipo propio. No condiciona el avance, pero indica si conviene subir la cámara.
+También se mide en qué porcentaje del tiempo se puede calcular el bloque del equipo propio. No condiciona el avance.
 
-Si no cumple, se graba de nuevo desde más alto antes de escribir más código.
+Si no cumple, se revisan la altura, el soporte o la detección antes de empezar la Fase 1.
 
 ### Fase 1: Extractor (Python)
-Herramientas de lente y calibración, detección en 4K por partes, tracking, agrupación por color y escritura del contrato.
+Herramientas de lente y calibración, detección en 4K por partes, compensación de movimiento, tracking, agrupación por color y escritura del contrato.
 
 ### Fase 2: Motor y visor (Rust + Tauri)
 Lectura del contrato, tablero 2D con video, bloque, Voronoi, posesión y correcciones.
