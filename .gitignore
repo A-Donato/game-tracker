@@ -1,0 +1,10 @@
+# Python
+.venv/
+__pycache__/
+
+# Videos, modelos y resultados: viven fuera del repo
+*.mp4
+*.mov
+*.pth
+*.pt
+*.onnx
